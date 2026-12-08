@@ -87,9 +87,24 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     if model_runner.device in ("cuda", "musa"):
         init_cublas()
 
-    # SSM models use the Mamba backend, not attention. Import inside the branch so
-    # non-SSM models don't load the Mamba-specific backend deps.
+    # Pure SSM / RNN models use a dedicated recurrent backend, not full
+    # attention. Import inside the branch so non-SSM models don't load the
+    # recurrent backend deps.
     if model_runner.model_config.attention_arch == AttentionArch.SSM:
+        from sglang.srt.configs.hybrid_arch import linear_attn_model_spec
+        from sglang.srt.configs.linear_attn_model_registry import import_backend_class
+
+        spec = linear_attn_model_spec(model_runner.model_config)
+        if spec is not None:
+            backend_cls = import_backend_class(spec.backend_class_name)
+            recurrent_backend = backend_cls(model_runner)
+            backend_name = backend_cls.__name__.lower()
+            return AttentionBackends(
+                attn_backend=recurrent_backend,
+                prefill_attention_backend_str=backend_name,
+                decode_attention_backend_str=backend_name,
+            )
+
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
             Mamba2AttnBackend,
         )

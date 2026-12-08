@@ -263,6 +263,11 @@ class HfModelConfigParser(ModelConfigParserBase):
             )
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
+        if config is None and config_dict.get("model_type") == "rwkv7_hf":
+            config = _CONFIG_REGISTRY["rwkv7_hf"].from_pretrained(
+                model, revision=revision
+            )
+            config._name_or_path = model
         if config is None:
             config = AutoConfig.from_pretrained(
                 model,
@@ -337,10 +342,13 @@ class HfModelConfigParser(ModelConfigParserBase):
             # already one of our classes.
             from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
             from sglang.srt.configs.mamba2 import Mamba2Config
+            from sglang.srt.configs.rwkv7 import RWKV7Config
 
             if config_dict.get("model_type") in QWEN4_MODEL_TYPES:
                 config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
-            elif not isinstance(config, (Mamba2Config, MambaConfig, FalconMambaConfig)):
+            elif not isinstance(
+                config, (Mamba2Config, MambaConfig, FalconMambaConfig, RWKV7Config)
+            ):
                 config = _CONFIG_REGISTRY[model_type].from_pretrained(
                     model, revision=revision
                 )

@@ -175,10 +175,13 @@ PURE_MAMBA1_ARCHITECTURES = (
     "MambaForCausalLM",
 )
 
-# Pure state-space (SSM) causal-LMs: no attention, so no num_attention_heads /
-# head_dim in their HF config. Used for head-dim derivation and attention-arch
-# detection below.
-PURE_SSM_ARCHITECTURES = ("Mamba2ForCausalLM",) + PURE_MAMBA1_ARCHITECTURES
+# Pure state-space / recurrent (SSM/RNN) causal-LMs: no full-attention layers,
+# so no KV cache head_dim / num_key_value_heads. Used for head-dim derivation
+# and attention-arch detection below.
+PURE_SSM_ARCHITECTURES = (
+    "Mamba2ForCausalLM",
+    "RWKV7ForCausalLM",
+) + PURE_MAMBA1_ARCHITECTURES
 
 
 class ModelImpl(str, Enum):
@@ -1719,18 +1722,23 @@ class ModelConfig:
                 # Validate before the generic defaults below fill missing fields.
                 validate_dflash_mla_draft_config(self.hf_config)
 
-        # Pure SSM models have no attention heads; use head_dim == 0 so the
-        # KV-cell size is 0 rather than a division on a missing head count.
+        # Pure SSM/RNN models have no full-attention heads; use head_dim == 0 so
+        # the KV-cell size is 0 (without mutating hf_text_config.head_dim, which
+        # models like RWKV7 use for their recurrent state head dimension).
         is_pure_ssm = any(
             arch in self.hf_config.architectures for arch in PURE_SSM_ARCHITECTURES
         )
+        if is_pure_ssm and getattr(
+            self.hf_text_config, "full_attention_layer_ids", None
+        ):
+            is_pure_ssm = False
 
         # Unify the config keys for hf_text_config
-        self.head_dim = getattr(self.hf_text_config, "head_dim", None)
-        if self.head_dim is None:
-            if is_pure_ssm:
-                self.head_dim = 0
-            else:
+        if is_pure_ssm:
+            self.head_dim = 0
+        else:
+            self.head_dim = getattr(self.hf_text_config, "head_dim", None)
+            if self.head_dim is None:
                 self.head_dim = (
                     self.hf_text_config.hidden_size
                     // self.hf_text_config.num_attention_heads
