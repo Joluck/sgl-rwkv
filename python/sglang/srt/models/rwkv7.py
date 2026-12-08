@@ -32,8 +32,11 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.attention.fla.rwkv7 import (
     rwkv7_addcmul_6,
+    rwkv7_fused_lora_4,
     rwkv7_gate_output_correction,
+    rwkv7_groupnorm_gate_output_correction,
     rwkv7_k_update,
+    rwkv7_pre_wkv_prepare,
     rwkv7_sqrelu,
 )
 from sglang.srt.configs.rwkv7 import RWKV7Config
@@ -250,6 +253,33 @@ class RWKV7Attention(nn.Module):
             {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
         )
 
+        self.quant_config = quant_config
+        self._r_w = config.decay_low_rank_dim
+        self._r_a = config.a_low_rank_dim
+        self._r_v = config.v_low_rank_dim if layer_idx != 0 else 0
+        self._r_g = config.gate_low_rank_dim
+        self._can_fuse_lora = (
+            quant_config is None
+            and self.key_dim_per_tp == self.value_dim_per_tp
+            and self._r_w % 32 == 0
+            and self._r_a % 32 == 0
+            and self._r_g % 32 == 0
+            and (layer_idx == 0 or self._r_v % 32 == 0)
+        )
+        self.register_buffer("_w_down_packed", None, persistent=False)
+
+    def prepare_fused_lora(self) -> None:
+        """Pack the 4 LoRA down-projection weights for fused 2-kernel execution."""
+        if not self._can_fuse_lora:
+            return
+        parts = [self.w_lora.down.weight.data, self.a_lora.down.weight.data]
+        if self.layer_idx != 0:
+            parts.append(self.v_lora.down.weight.data)
+        parts.append(self.g_lora.down.weight.data)
+        self.register_buffer(
+            "_w_down_packed", torch.cat(parts, dim=0).contiguous(), persistent=False
+        )
+
     @eager_on_graph
     def _eager_token_shift(self, x: torch.Tensor, out: torch.Tensor) -> None:
         forward_batch = get_forward_batch()
@@ -290,62 +320,119 @@ class RWKV7Attention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         v_first: Optional[torch.Tensor] = None,
+        pre_mixed: Optional[Tuple[torch.Tensor, ...]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         num_tokens = hidden_states.shape[0]
         in_bcg = is_in_breakable_cuda_graph()
         attn_backend = get_attn_backend()
         rwkv_backend = getattr(attn_backend, "linear_attn_backend", attn_backend)
 
-        # 1. Token shift (state_offset=0 -> attention shift state in conv[0])
-        if in_bcg:
-            delta = torch.empty_like(hidden_states)
-            self._eager_token_shift(hidden_states, delta)
+        # 1. Token shift + 6-way interpolation
+        if pre_mixed is not None:
+            xr, xw, xk, xv, xa, xg = pre_mixed
         else:
-            delta = rwkv_backend.token_shift(
+            if in_bcg:
+                delta = torch.empty_like(hidden_states)
+                self._eager_token_shift(hidden_states, delta)
+            else:
+                delta = rwkv_backend.token_shift(
+                    hidden_states,
+                    layer_id=self.layer_idx,
+                    state_offset=0,
+                    forward_batch=forward_batch,
+                )
+            xr, xw, xk, xv, xa, xg = rwkv7_addcmul_6(
                 hidden_states,
-                layer_id=self.layer_idx,
-                state_offset=0,
-                forward_batch=forward_batch,
+                delta,
+                self.x_r,
+                self.x_w,
+                self.x_k,
+                self.x_v,
+                self.x_a,
+                self.x_g,
             )
-        xr, xw, xk, xv, xa, xg = rwkv7_addcmul_6(
-            hidden_states,
-            delta,
-            self.x_r,
-            self.x_w,
-            self.x_k,
-            self.x_v,
-            self.x_a,
-            self.x_g,
-        )
 
         # 2. Projections & low-rank adapters
         r, _ = self.r_proj(xr)
-        w = _DECAY_SCALE * self.w_lora(xw).sigmoid()
         k, _ = self.k_proj(xk)
         v, _ = self.v_proj(xv)
 
+        if self._w_down_packed is not None and num_tokens <= 1024:
+            w, a, v_gate, g = rwkv7_fused_lora_4(
+                xw=xw,
+                xa=xa,
+                xv=xv,
+                xg=xg,
+                w_down_packed=self._w_down_packed,
+                w_up=self.w_lora.up.weight,
+                b_w=self.w_lora.up.bias,
+                a_up=self.a_lora.up.weight,
+                b_a=self.a_lora.up.bias,
+                v_up=self.v_lora.up.weight if self.layer_idx != 0 else None,
+                b_v=self.v_lora.up.bias if self.layer_idx != 0 else None,
+                g_up=self.g_lora.up.weight,
+                r_w=self._r_w,
+                r_a=self._r_a,
+                r_v=self._r_v,
+                r_g=self._r_g,
+            )
+        else:
+            w = _DECAY_SCALE * self.w_lora(xw).sigmoid()
+            v_gate = self.v_lora(xv).sigmoid() if self.layer_idx != 0 else None
+            a = self.a_lora(xa).sigmoid()
+            g = self.g_lora(xg)
+
+        # 3. Fused key normalization (kk), ICL key update (k), and optional v_first lerp
         if self.layer_idx == 0:
             v_first = v
+            if self.head_dim == self.head_v_dim:
+                kk, k_h, _ = rwkv7_pre_wkv_prepare(
+                    k=k,
+                    a=a,
+                    k_k=self.k_k,
+                    k_a=self.k_a,
+                    head_dim=self.head_dim,
+                )
+                v_h = v.view(num_tokens, self.num_heads_per_tp, self.head_v_dim)
+            else:
+                kk = F.normalize(
+                    (k * self.k_k).view(num_tokens, self.num_heads_per_tp, self.head_dim),
+                    dim=-1,
+                    p=2.0,
+                )
+                k_h = rwkv7_k_update(k, a, self.k_a).view(
+                    num_tokens, self.num_heads_per_tp, self.head_dim
+                )
+                v_h = v.view(num_tokens, self.num_heads_per_tp, self.head_v_dim)
         else:
-            assert v_first is not None
-            v = torch.lerp(v, v_first, self.v_lora(xv).sigmoid())
-
-        a = self.a_lora(xa).sigmoid()
-        g = self.g_lora(xg)
-
-        # 3. Key normalization (kk) and in-context learning key update (k)
-        kk = F.normalize(
-            (k * self.k_k).view(num_tokens, self.num_heads_per_tp, self.head_dim),
-            dim=-1,
-            p=2.0,
-        )
-        k = rwkv7_k_update(k, a, self.k_a)
+            assert v_first is not None and v_gate is not None
+            if self.head_dim == self.head_v_dim:
+                kk, k_h, v_h = rwkv7_pre_wkv_prepare(
+                    k=k,
+                    a=a,
+                    k_k=self.k_k,
+                    k_a=self.k_a,
+                    v=v,
+                    v_first=v_first,
+                    v_gate=v_gate,
+                    head_dim=self.head_dim,
+                )
+                assert v_h is not None
+            else:
+                v = torch.lerp(v, v_first, v_gate)
+                kk = F.normalize(
+                    (k * self.k_k).view(num_tokens, self.num_heads_per_tp, self.head_dim),
+                    dim=-1,
+                    p=2.0,
+                )
+                k_h = rwkv7_k_update(k, a, self.k_a).view(
+                    num_tokens, self.num_heads_per_tp, self.head_dim
+                )
+                v_h = v.view(num_tokens, self.num_heads_per_tp, self.head_v_dim)
 
         r_h = r.view(num_tokens, self.num_heads_per_tp, self.head_dim)
         w_h = w.view(num_tokens, self.num_heads_per_tp, self.head_dim)
-        k_h = k.view(num_tokens, self.num_heads_per_tp, self.head_dim)
         a_h = a.view(num_tokens, self.num_heads_per_tp, self.head_dim)
-        v_h = v.view(num_tokens, self.num_heads_per_tp, self.head_v_dim)
 
         # 4. WKV recurrence (MambaPool temporal state updated in-place)
         if in_bcg:
@@ -363,9 +450,18 @@ class RWKV7Attention(nn.Module):
                 forward_batch=forward_batch,
             )
 
-        # 5. Per-head GroupNorm + residual key-value output correction + gate + out_proj
-        o = self.g_norm(o_h.reshape(num_tokens, self.value_dim_per_tp))
-        o = rwkv7_gate_output_correction(o, r_h, k_h, self.r_k, v_h, g)
+        # 5. Fused per-head GroupNorm + residual key-value output correction + gate -> out_proj
+        o = rwkv7_groupnorm_gate_output_correction(
+            o=o_h.reshape(num_tokens, self.value_dim_per_tp),
+            gn_weight=self.g_norm.weight,
+            gn_bias=self.g_norm.bias,
+            eps=self.g_norm.eps,
+            r=r_h,
+            k=k_h,
+            r_k=self.r_k,
+            v=v_h,
+            g=g,
+        )
         o, _ = self.o_proj(o)
         return o, v_first
 
@@ -431,21 +527,25 @@ class RWKV7FeedForward(nn.Module):
         self,
         x: torch.Tensor,
         forward_batch: ForwardBatch,
+        pre_shifted: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # state_offset = hidden_size -> FFN shift state slice in conv[0]
-        if is_in_breakable_cuda_graph():
-            delta = torch.empty_like(x)
-            self._eager_token_shift(x, delta)
+        if pre_shifted is not None:
+            x_shifted = pre_shifted
         else:
-            attn_backend = get_attn_backend()
-            rwkv_backend = getattr(attn_backend, "linear_attn_backend", attn_backend)
-            delta = rwkv_backend.token_shift(
-                x,
-                layer_id=self.layer_idx,
-                state_offset=self.hidden_size,
-                forward_batch=forward_batch,
-            )
-        x_shifted = x.addcmul(delta, self.x_k)
+            # state_offset = hidden_size -> FFN shift state slice in conv[0]
+            if is_in_breakable_cuda_graph():
+                delta = torch.empty_like(x)
+                self._eager_token_shift(x, delta)
+            else:
+                attn_backend = get_attn_backend()
+                rwkv_backend = getattr(attn_backend, "linear_attn_backend", attn_backend)
+                delta = rwkv_backend.token_shift(
+                    x,
+                    layer_id=self.layer_idx,
+                    state_offset=self.hidden_size,
+                    forward_batch=forward_batch,
+                )
+            x_shifted = x.addcmul(delta, self.x_k)
         k, _ = self.key(x_shifted)
         k = rwkv7_sqrelu(k)
         out, _ = self.value(k)
@@ -505,7 +605,53 @@ class RWKV7Block(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         v_first: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        pending_add: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        in_bcg = is_in_breakable_cuda_graph()
+        attn_backend = get_attn_backend()
+        rwkv_backend = getattr(attn_backend, "linear_attn_backend", attn_backend)
+
+        if not in_bcg and rwkv_backend.is_pure_decode():
+            residual = (
+                self.pre_norm(hidden_states)
+                if hasattr(self, "pre_norm")
+                else hidden_states
+            )
+            residual, xr, xw, xk, xv, xa, xg = rwkv_backend.add_ln_token_shift_mix6_decode(
+                residual=residual,
+                prev_out=pending_add,
+                ln_weight=self.attn_norm.weight,
+                ln_bias=self.attn_norm.bias,
+                eps=self.attn_norm.eps,
+                layer_id=self.layer_idx,
+                x_r=self.attn.x_r,
+                x_w=self.attn.x_w,
+                x_k=self.attn.x_k,
+                x_v=self.attn.x_v,
+                x_a=self.attn.x_a,
+                x_g=self.attn.x_g,
+            )
+            attn_out, v_first = self.attn(
+                residual,
+                forward_batch,
+                v_first=v_first,
+                pre_mixed=(xr, xw, xk, xv, xa, xg),
+            )
+            residual, x_shifted = rwkv_backend.add_ln_token_shift_mix1_decode(
+                residual=residual,
+                attn_out=attn_out,
+                ln_weight=self.ffn_norm.weight,
+                ln_bias=self.ffn_norm.bias,
+                eps=self.ffn_norm.eps,
+                layer_id=self.layer_idx,
+                ffn_x_k=self.ffn.x_k,
+            )
+            ffn_out = self.ffn(residual, forward_batch, pre_shifted=x_shifted)
+            rwkv_backend.track_decode_state(self.layer_idx, forward_batch)
+            return residual, v_first, ffn_out
+
+        if pending_add is not None:
+            hidden_states = hidden_states + pending_add
         residual = (
             self.pre_norm(hidden_states)
             if hasattr(self, "pre_norm")
@@ -521,14 +667,12 @@ class RWKV7Block(nn.Module):
         hidden_states = residual + ffn_out
 
         # Snapshot decode state AFTER both attention and FFN have updated conv[0] & temporal.
-        if is_in_breakable_cuda_graph():
+        if in_bcg:
             self._eager_track_decode_state()
         else:
-            attn_backend = get_attn_backend()
-            rwkv_backend = getattr(attn_backend, "linear_attn_backend", attn_backend)
             rwkv_backend.track_decode_state(self.layer_idx, forward_batch)
 
-        return hidden_states, v_first
+        return hidden_states, v_first, None
 
 
 class RWKV7Model(nn.Module):
@@ -580,8 +724,16 @@ class RWKV7Model(nn.Module):
             else self.embed_tokens(input_ids)
         )
         v_first = None
+        pending_add = None
         for layer in self.layers:
-            hidden_states, v_first = layer(hidden_states, forward_batch, v_first=v_first)
+            hidden_states, v_first, pending_add = layer(
+                hidden_states,
+                forward_batch,
+                v_first=v_first,
+                pending_add=pending_add,
+            )
+        if pending_add is not None:
+            hidden_states = hidden_states + pending_add
         hidden_states = self.norm(hidden_states)
         return hidden_states
 
@@ -677,6 +829,9 @@ class RWKV7ForCausalLM(nn.Module):
             logger.warning(
                 f"The following RWKV-7 parameters were not loaded: {sorted(unloaded_params)}"
             )
+
+        for layer in self.model.layers:
+            layer.attn.prepare_fused_lora()
 
         return loaded_params
 

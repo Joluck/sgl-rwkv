@@ -603,7 +603,7 @@ def fused_recurrent_rwkv7_decode(
     if N == 0:
         return o
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = triton.next_power_of_2(V) if (N >= 16 and V <= 64) else min(triton.next_power_of_2(V), 32)
     grid = (triton.cdiv(V, BV) * N * H,)
     _fused_recurrent_rwkv7_decode_kernel[grid](
         r,
@@ -622,7 +622,7 @@ def fused_recurrent_rwkv7_decode(
         V=V,
         BK=BK,
         BV=BV,
-        num_warps=4,
+        num_warps=2,
     )
     return o
 
@@ -1487,3 +1487,731 @@ def chunk_rwkv7_varlen(
         num_warps=4,
     )
     return o, h, h_track_buf
+
+
+# ---------------------------------------------------------------------------
+# High-performance lossless fused RWKV-7 kernels
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _rwkv7_add_ln_token_shift_mix6_decode_kernel(
+    res_ptr,
+    prev_out_ptr,
+    res_out_ptr,
+    ln_w_ptr,
+    ln_b_ptr,
+    conv_state_ptr,
+    state_indices_ptr,
+    xr_w_ptr,
+    xw_w_ptr,
+    xk_w_ptr,
+    xv_w_ptr,
+    xa_w_ptr,
+    xg_w_ptr,
+    out_r_ptr,
+    out_w_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    out_a_ptr,
+    out_g_ptr,
+    stride_n,
+    stride_conv_slot,
+    stride_conv_d,
+    state_offset,
+    eps,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_PREV_OUT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    i_n = tl.program_id(0).to(tl.int64)
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    row_off = i_n * stride_n + offs_d
+
+    h = tl.load(res_ptr + row_off, mask=mask_d, other=0.0).to(tl.float32)
+    if HAS_PREV_OUT:
+        p_out = tl.load(prev_out_ptr + row_off, mask=mask_d, other=0.0).to(tl.float32)
+        h = h + p_out
+        tl.store(
+            res_out_ptr + row_off,
+            h.to(res_out_ptr.dtype.element_ty),
+            mask=mask_d,
+        )
+        # Round residual to model dtype before LN to match unfused residual + ln1
+        h = h.to(res_out_ptr.dtype.element_ty).to(tl.float32)
+
+    mean = tl.sum(h, axis=0) / D
+    diff = tl.where(mask_d, h - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / D
+    rstd = tl.rsqrt(var + eps)
+
+    ln_w = tl.load(ln_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    x_norm = diff * rstd * ln_w
+    if HAS_BIAS:
+        ln_b = tl.load(ln_b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        x_norm = x_norm + ln_b
+
+    out_dtype = out_r_ptr.dtype.element_ty
+    x_q = x_norm.to(out_dtype)
+    x_f = x_q.to(tl.float32)
+
+    state_idx = tl.load(state_indices_ptr + i_n).to(tl.int64)
+    if state_idx >= 0:
+        p_conv = (
+            conv_state_ptr
+            + state_idx * stride_conv_slot
+            + (state_offset + offs_d) * stride_conv_d
+        )
+        prev = tl.load(p_conv, mask=mask_d, other=0.0).to(out_dtype).to(tl.float32)
+        tl.store(p_conv, x_q.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
+        delta = (prev - x_f).to(out_dtype).to(tl.float32)
+    else:
+        delta = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+    wr = tl.load(xr_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    ww = tl.load(xw_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    wk = tl.load(xk_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    wv = tl.load(xv_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    wa = tl.load(xa_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    wg = tl.load(xg_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+
+    tl.store(out_r_ptr + row_off, tl.fma(delta, wr, x_f).to(out_dtype), mask=mask_d)
+    tl.store(out_w_ptr + row_off, tl.fma(delta, ww, x_f).to(out_dtype), mask=mask_d)
+    tl.store(out_k_ptr + row_off, tl.fma(delta, wk, x_f).to(out_dtype), mask=mask_d)
+    tl.store(out_v_ptr + row_off, tl.fma(delta, wv, x_f).to(out_dtype), mask=mask_d)
+    tl.store(out_a_ptr + row_off, tl.fma(delta, wa, x_f).to(out_dtype), mask=mask_d)
+    tl.store(out_g_ptr + row_off, tl.fma(delta, wg, x_f).to(out_dtype), mask=mask_d)
+
+
+def rwkv7_add_ln_token_shift_mix6_decode(
+    residual: torch.Tensor,
+    prev_out: Optional[torch.Tensor],
+    ln_weight: torch.Tensor,
+    ln_bias: Optional[torch.Tensor],
+    eps: float,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    state_offset: int,
+    x_r: torch.Tensor,
+    x_w: torch.Tensor,
+    x_k: torch.Tensor,
+    x_v: torch.Tensor,
+    x_a: torch.Tensor,
+    x_g: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused ``(residual [+ prev_out]) -> LayerNorm -> decode token_shift -> 6x addcmul``.
+
+    Returns ``(new_residual, xr, xw, xk, xv, xa, xg)``. CUDA-Graph safe.
+    """
+    N, D = residual.shape
+    xr = torch.empty_like(residual)
+    xw = torch.empty_like(residual)
+    xk = torch.empty_like(residual)
+    xv = torch.empty_like(residual)
+    xa = torch.empty_like(residual)
+    xg = torch.empty_like(residual)
+    res_out = torch.empty_like(residual) if prev_out is not None else residual
+    if N == 0:
+        return res_out, xr, xw, xk, xv, xa, xg
+    BLOCK_D = triton.next_power_of_2(D)
+    _rwkv7_add_ln_token_shift_mix6_decode_kernel[(N,)](
+        residual,
+        prev_out if prev_out is not None else residual,
+        res_out,
+        ln_weight,
+        ln_bias if ln_bias is not None else ln_weight,
+        conv_state,
+        state_indices,
+        x_r,
+        x_w,
+        x_k,
+        x_v,
+        x_a,
+        x_g,
+        xr,
+        xw,
+        xk,
+        xv,
+        xa,
+        xg,
+        residual.stride(0),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        state_offset,
+        eps,
+        D=D,
+        BLOCK_D=BLOCK_D,
+        HAS_PREV_OUT=prev_out is not None,
+        HAS_BIAS=ln_bias is not None,
+        num_warps=8,
+    )
+    return res_out, xr, xw, xk, xv, xa, xg
+
+
+@triton.jit
+def _rwkv7_add_ln_token_shift_mix1_decode_kernel(
+    res_ptr,
+    attn_out_ptr,
+    res_out_ptr,
+    ln_w_ptr,
+    ln_b_ptr,
+    conv_state_ptr,
+    state_indices_ptr,
+    xk_w_ptr,
+    out_ptr,
+    stride_n,
+    stride_conv_slot,
+    stride_conv_d,
+    state_offset,
+    eps,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    i_n = tl.program_id(0).to(tl.int64)
+    offs_d = tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    row_off = i_n * stride_n + offs_d
+
+    out_dtype = out_ptr.dtype.element_ty
+    h = (
+        tl.load(res_ptr + row_off, mask=mask_d, other=0.0).to(tl.float32)
+        + tl.load(attn_out_ptr + row_off, mask=mask_d, other=0.0).to(tl.float32)
+    )
+    h_q = h.to(out_dtype)
+    tl.store(res_out_ptr + row_off, h_q, mask=mask_d)
+    h_f = h_q.to(tl.float32)
+
+    mean = tl.sum(h_f, axis=0) / D
+    diff = tl.where(mask_d, h_f - mean, 0.0)
+    var = tl.sum(diff * diff, axis=0) / D
+    rstd = tl.rsqrt(var + eps)
+
+    ln_w = tl.load(ln_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    x_norm = diff * rstd * ln_w
+    if HAS_BIAS:
+        ln_b = tl.load(ln_b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        x_norm = x_norm + ln_b
+
+    x_q = x_norm.to(out_dtype)
+    x_f = x_q.to(tl.float32)
+
+    state_idx = tl.load(state_indices_ptr + i_n).to(tl.int64)
+    if state_idx >= 0:
+        p_conv = (
+            conv_state_ptr
+            + state_idx * stride_conv_slot
+            + (state_offset + offs_d) * stride_conv_d
+        )
+        prev = tl.load(p_conv, mask=mask_d, other=0.0).to(out_dtype).to(tl.float32)
+        tl.store(p_conv, x_q.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
+        delta = (prev - x_f).to(out_dtype).to(tl.float32)
+    else:
+        delta = tl.zeros([BLOCK_D], dtype=tl.float32)
+
+    wk = tl.load(xk_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row_off, tl.fma(delta, wk, x_f).to(out_dtype), mask=mask_d)
+
+
+def rwkv7_add_ln_token_shift_mix1_decode(
+    residual: torch.Tensor,
+    attn_out: torch.Tensor,
+    ln_weight: torch.Tensor,
+    ln_bias: Optional[torch.Tensor],
+    eps: float,
+    conv_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    state_offset: int,
+    ffn_x_k: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``residual + attn_out -> LayerNorm -> FFN decode token_shift -> addcmul``.
+
+    Returns ``(new_residual, x_shifted)``. CUDA-Graph safe.
+    """
+    N, D = residual.shape
+    res_out = torch.empty_like(residual)
+    x_shifted = torch.empty_like(residual)
+    if N == 0:
+        return res_out, x_shifted
+    BLOCK_D = triton.next_power_of_2(D)
+    _rwkv7_add_ln_token_shift_mix1_decode_kernel[(N,)](
+        residual,
+        attn_out,
+        res_out,
+        ln_weight,
+        ln_bias if ln_bias is not None else ln_weight,
+        conv_state,
+        state_indices,
+        ffn_x_k,
+        x_shifted,
+        residual.stride(0),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        state_offset,
+        eps,
+        D=D,
+        BLOCK_D=BLOCK_D,
+        HAS_BIAS=ln_bias is not None,
+        num_warps=8,
+    )
+    return res_out, x_shifted
+
+
+@triton.jit
+def _rwkv7_fused_lora_down_4_kernel(
+    xw_ptr,
+    xa_ptr,
+    xv_ptr,
+    xg_ptr,
+    W_ptr,
+    out_ptr,
+    N,
+    D: tl.constexpr,
+    R_W: tl.constexpr,
+    R_A: tl.constexpr,
+    R_V: tl.constexpr,
+    R_G: tl.constexpr,
+    R_TOT: tl.constexpr,
+    HAS_V: tl.constexpr,
+    BN: tl.constexpr,
+    BD: tl.constexpr,
+    BR: tl.constexpr,
+):
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    bw = R_W // BR
+    ba = R_A // BR
+    bv = (R_V // BR) if HAS_V else 0
+    if pid_r < bw:
+        x_base = xw_ptr
+        r_start = pid_r * BR
+        act_kind = 1  # tanh
+    elif pid_r < bw + ba:
+        x_base = xa_ptr
+        r_start = R_W + (pid_r - bw) * BR
+        act_kind = 0  # none
+    elif pid_r < bw + ba + bv:
+        x_base = xv_ptr
+        r_start = R_W + R_A + (pid_r - bw - ba) * BR
+        act_kind = 0  # none
+    else:
+        x_base = xg_ptr
+        r_start = R_W + R_A + (R_V if HAS_V else 0) + (pid_r - bw - ba - bv) * BR
+        act_kind = 2  # sigmoid
+
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_r = r_start + tl.arange(0, BR)
+    mask_n = offs_n < N
+    mask_r = offs_r < R_TOT
+
+    acc = tl.zeros([BN, BR], dtype=tl.float32)
+    for k0 in range(0, D, BD):
+        offs_d = k0 + tl.arange(0, BD)
+        mask_d = offs_d < D
+        x = tl.load(
+            x_base + offs_n[:, None] * D + offs_d[None, :],
+            mask=mask_n[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            W_ptr + offs_r[:, None] * D + offs_d[None, :],
+            mask=mask_r[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        acc += tl.dot(x, tl.trans(w))
+
+    if act_kind == 1:
+        acc = 2.0 * tl.sigmoid(2.0 * acc) - 1.0
+    elif act_kind == 2:
+        acc = tl.sigmoid(acc)
+    tl.store(
+        out_ptr + offs_n[:, None] * R_TOT + offs_r[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=mask_n[:, None] & mask_r[None, :],
+    )
+
+
+@triton.jit
+def _rwkv7_fused_lora_up_4_kernel(
+    h_ptr,
+    W_w_ptr,
+    b_w_ptr,
+    W_a_ptr,
+    b_a_ptr,
+    W_v_ptr,
+    b_v_ptr,
+    W_g_ptr,
+    out_w_ptr,
+    out_a_ptr,
+    out_v_ptr,
+    out_g_ptr,
+    N,
+    D_OUT: tl.constexpr,
+    R_W: tl.constexpr,
+    R_A: tl.constexpr,
+    R_V: tl.constexpr,
+    R_G: tl.constexpr,
+    R_TOT: tl.constexpr,
+    HAS_V: tl.constexpr,
+    BN: tl.constexpr,
+    BD: tl.constexpr,
+    BR: tl.constexpr,
+):
+    seg = tl.program_id(0).to(tl.int64)
+    pid_d = tl.program_id(1).to(tl.int64)
+    pid_n = tl.program_id(2).to(tl.int64)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_d = pid_d * BD + tl.arange(0, BD)
+    mask_n = offs_n < N
+    mask_d = offs_d < D_OUT
+
+    if seg == 0:
+        r_off = 0
+        R = R_W
+        W_p = W_w_ptr
+        b = tl.load(b_w_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        out_p = out_w_ptr
+        post = 1  # -exp(-0.5) * sigmoid
+    elif seg == 1:
+        r_off = R_W
+        R = R_A
+        W_p = W_a_ptr
+        b = tl.load(b_a_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        out_p = out_a_ptr
+        post = 2  # sigmoid
+    elif seg == 2 and HAS_V:
+        r_off = R_W + R_A
+        R = R_V
+        W_p = W_v_ptr
+        b = tl.load(b_v_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        out_p = out_v_ptr
+        post = 2  # sigmoid
+    else:
+        r_off = R_W + R_A + (R_V if HAS_V else 0)
+        R = R_G
+        W_p = W_g_ptr
+        b = tl.zeros([BD], dtype=tl.float32)
+        out_p = out_g_ptr
+        post = 0  # identity
+
+    acc = tl.zeros([BN, BD], dtype=tl.float32)
+    for r0 in range(0, R, BR):
+        offs_r = r0 + tl.arange(0, BR)
+        mask_r = offs_r < R
+        h = tl.load(
+            h_ptr + offs_n[:, None] * R_TOT + (r_off + offs_r)[None, :],
+            mask=mask_n[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        w = tl.load(
+            W_p + offs_d[:, None] * R + offs_r[None, :],
+            mask=mask_d[:, None] & mask_r[None, :],
+            other=0.0,
+        )
+        acc += tl.dot(h, tl.trans(w))
+
+    acc = acc + b[None, :]
+    if post == 1:
+        acc = -0.6065306597126334 * tl.sigmoid(acc)
+    elif post == 2:
+        acc = tl.sigmoid(acc)
+    tl.store(
+        out_p + offs_n[:, None] * D_OUT + offs_d[None, :],
+        acc.to(out_p.dtype.element_ty),
+        mask=mask_n[:, None] & mask_d[None, :],
+    )
+
+
+def rwkv7_fused_lora_4(
+    xw: torch.Tensor,
+    xa: torch.Tensor,
+    xv: torch.Tensor,
+    xg: torch.Tensor,
+    w_down_packed: torch.Tensor,
+    w_up: torch.Tensor,
+    b_w: torch.Tensor,
+    a_up: torch.Tensor,
+    b_a: torch.Tensor,
+    v_up: Optional[torch.Tensor],
+    b_v: Optional[torch.Tensor],
+    g_up: torch.Tensor,
+    r_w: int,
+    r_a: int,
+    r_v: int,
+    r_g: int,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """Fused 4-branch RWKV-7 LoRA (down+act and up+bias+post-act) in 2 Triton kernels.
+
+    Computes:
+      - ``w = -exp(-0.5) * sigmoid(w_up(tanh(w_down(xw))) + b_w)``
+      - ``a = sigmoid(a_up(a_down(xa)) + b_a)``
+      - ``v_gate = sigmoid(v_up(v_down(xv)) + b_v)`` (if ``v_up is not None``)
+      - ``g = g_up(sigmoid(g_down(xg)))``
+    """
+    N, D = xw.shape
+    D_out = w_up.shape[0]
+    has_v = v_up is not None
+    r_tot = r_w + r_a + (r_v if has_v else 0) + r_g
+
+    ow = xw.new_empty(N, D_out)
+    oa = xw.new_empty(N, D_out)
+    ov = xw.new_empty(N, D_out) if has_v else None
+    og = xw.new_empty(N, D_out)
+    if N == 0:
+        return ow, oa, ov, og
+
+    h_buf = xw.new_empty(N, r_tot)
+    BR = 32
+    BN = 16 if N <= 16 else (32 if N <= 32 else 64)
+    _rwkv7_fused_lora_down_4_kernel[(r_tot // BR, triton.cdiv(N, BN))](
+        xw,
+        xa,
+        xv,
+        xg,
+        w_down_packed,
+        h_buf,
+        N,
+        D=D,
+        R_W=r_w,
+        R_A=r_a,
+        R_V=r_v if has_v else 0,
+        R_G=r_g,
+        R_TOT=r_tot,
+        HAS_V=has_v,
+        BN=BN,
+        BD=64,
+        BR=BR,
+        num_warps=4,
+    )
+    n_segs = 4 if has_v else 3
+    _rwkv7_fused_lora_up_4_kernel[(n_segs, triton.cdiv(D_out, 64), triton.cdiv(N, BN))](
+        h_buf,
+        w_up,
+        b_w,
+        a_up,
+        b_a,
+        v_up if has_v else w_up,
+        b_v if has_v else b_w,
+        g_up,
+        ow,
+        oa,
+        ov if has_v else ow,
+        og,
+        N,
+        D_OUT=D_out,
+        R_W=r_w,
+        R_A=r_a,
+        R_V=r_v if has_v else 0,
+        R_G=r_g,
+        R_TOT=r_tot,
+        HAS_V=has_v,
+        BN=BN,
+        BD=64,
+        BR=BR,
+        num_warps=4,
+    )
+    return ow, oa, ov, og
+
+
+@triton.jit
+def _rwkv7_pre_wkv_prepare_kernel(
+    k_ptr,
+    a_ptr,
+    v_ptr,
+    v_first_ptr,
+    v_gate_ptr,
+    k_k_ptr,
+    k_a_ptr,
+    kk_out_ptr,
+    k_out_ptr,
+    v_out_ptr,
+    T,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    BK: tl.constexpr,
+    BT: tl.constexpr,
+    HAS_V_LERP: tl.constexpr,
+):
+    i_t_blk = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+
+    offs_t = i_t_blk * BT + tl.arange(0, BT)
+    mask_t = offs_t < T
+    offs_k = tl.arange(0, BK)
+    mask_k = offs_k < K
+    mask_tk = mask_t[:, None] & mask_k[None, :]
+
+    base_hk = i_h * K + offs_k
+    base_tk = offs_t[:, None] * (H * K) + base_hk[None, :]
+
+    k_raw = tl.load(k_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+    a_val = tl.load(a_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+    kk_w = tl.load(k_k_ptr + base_hk, mask=mask_k, other=0.0).to(tl.float32)
+    ka_w = tl.load(k_a_ptr + base_hk, mask=mask_k, other=0.0).to(tl.float32)
+
+    # kk = F.normalize(k * k_k, p=2.0, dim=-1, eps=1e-12)
+    k_scaled = k_raw * kk_w[None, :]
+    norm_sq = tl.sum(k_scaled * k_scaled, axis=1)
+    denom = tl.maximum(tl.sqrt(norm_sq), 1e-12)
+    kk_norm = k_scaled / denom[:, None]
+
+    # k_out = k * (1 + (a - 1) * k_a)
+    k_upd = tl.fma(k_raw * (a_val - 1.0), ka_w[None, :], k_raw)
+
+    out_dtype = kk_out_ptr.dtype.element_ty
+    tl.store(kk_out_ptr + base_tk, kk_norm.to(out_dtype), mask=mask_tk)
+    tl.store(k_out_ptr + base_tk, k_upd.to(out_dtype), mask=mask_tk)
+
+    if HAS_V_LERP:
+        v_raw = tl.load(v_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+        vf = tl.load(v_first_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+        vg = tl.load(v_gate_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+        v_lerp = tl.fma(vg, vf - v_raw, v_raw)
+        tl.store(v_out_ptr + base_tk, v_lerp.to(out_dtype), mask=mask_tk)
+
+
+def rwkv7_pre_wkv_prepare(
+    k: torch.Tensor,
+    a: torch.Tensor,
+    k_k: torch.Tensor,
+    k_a: torch.Tensor,
+    v: Optional[torch.Tensor] = None,
+    v_first: Optional[torch.Tensor] = None,
+    v_gate: Optional[torch.Tensor] = None,
+    head_dim: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Fused ``kk = L2Norm(k * k_k)``, ``k_out = k*(1 + (a-1)*k_a)``, optional ``v_out = lerp(v, v_first, v_gate)``."""
+    T, D = k.shape
+    H = D // head_dim
+    has_v_lerp = v is not None and v_first is not None and v_gate is not None
+    kk_out = k.new_empty(T, H, head_dim)
+    k_out = k.new_empty(T, H, head_dim)
+    v_out = v.new_empty(T, H, head_dim) if has_v_lerp else None
+    if T == 0:
+        return kk_out, k_out, v_out
+    BK = triton.next_power_of_2(head_dim)
+    BT = 4 if T >= 4 else 1
+    _rwkv7_pre_wkv_prepare_kernel[(triton.cdiv(T, BT), H)](
+        k,
+        a,
+        v if has_v_lerp else k,
+        v_first if has_v_lerp else k,
+        v_gate if has_v_lerp else k,
+        k_k,
+        k_a,
+        kk_out,
+        k_out,
+        v_out if has_v_lerp else k_out,
+        T,
+        H=H,
+        K=head_dim,
+        BK=BK,
+        BT=BT,
+        HAS_V_LERP=has_v_lerp,
+        num_warps=4,
+    )
+    return kk_out, k_out, v_out
+
+
+@triton.jit
+def _rwkv7_groupnorm_gate_output_correction_kernel(
+    o_ptr,
+    gn_w_ptr,
+    gn_b_ptr,
+    r_ptr,
+    k_ptr,
+    rk_ptr,
+    v_ptr,
+    g_ptr,
+    out_ptr,
+    T,
+    eps,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    BT: tl.constexpr,
+):
+    i_t_blk = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+
+    offs_t = i_t_blk * BT + tl.arange(0, BT)
+    mask_t = offs_t < T
+
+    offs_k = tl.arange(0, BK)
+    mask_k = offs_k < K
+    mask_tk = mask_t[:, None] & mask_k[None, :]
+
+    offs_v = tl.arange(0, BV)
+    mask_v = offs_v < V
+    mask_tv = mask_t[:, None] & mask_v[None, :]
+
+    # Per-head GroupNorm (num_groups == H) in exact fp32
+    base_hv = i_h * V + offs_v
+    base_tv = offs_t[:, None] * (H * V) + base_hv[None, :]
+    o = tl.load(o_ptr + base_tv, mask=mask_tv, other=0.0).to(tl.float32)
+    mean = tl.sum(o, axis=1) / V
+    diff = tl.where(mask_tv, o - mean[:, None], 0.0)
+    var = tl.sum(diff * diff, axis=1) / V
+    rstd = tl.rsqrt(var + eps)
+    gn_w = tl.load(gn_w_ptr + base_hv, mask=mask_v, other=0.0).to(tl.float32)
+    gn_b = tl.load(gn_b_ptr + base_hv, mask=mask_v, other=0.0).to(tl.float32)
+    o_norm = diff * rstd[:, None] * gn_w[None, :] + gn_b[None, :]
+
+    # Residual key-value output correction + gate
+    rk = tl.load(rk_ptr + i_h * K + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    base_tk = offs_t[:, None] * (H * K) + i_h * K + offs_k[None, :]
+    r = tl.load(r_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+    k = tl.load(k_ptr + base_tk, mask=mask_tk, other=0.0).to(tl.float32)
+    corr_scalar = tl.sum(r * k * rk[None, :], axis=1)[:, None]
+
+    v = tl.load(v_ptr + base_tv, mask=mask_tv, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + base_tv, mask=mask_tv, other=0.0).to(tl.float32)
+    out = (o_norm + corr_scalar * v) * g
+    tl.store(out_ptr + base_tv, out.to(out_ptr.dtype.element_ty), mask=mask_tv)
+
+
+def rwkv7_groupnorm_gate_output_correction(
+    o: torch.Tensor,
+    gn_weight: torch.Tensor,
+    gn_bias: torch.Tensor,
+    eps: float,
+    r: torch.Tensor,
+    k: torch.Tensor,
+    r_k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+) -> torch.Tensor:
+    """Fused per-head GroupNorm + ``(o_norm + (r*k*r_k).sum(-1, True)*v) * g``."""
+    T, H, K = r.shape
+    V = v.shape[-1]
+    out = o.new_empty(T, H * V)
+    if T == 0:
+        return out
+    BK = triton.next_power_of_2(K)
+    BV = triton.next_power_of_2(V)
+    BT = 4 if T >= 4 else 1
+    _rwkv7_groupnorm_gate_output_correction_kernel[(triton.cdiv(T, BT), H)](
+        o,
+        gn_weight,
+        gn_bias,
+        r,
+        k,
+        r_k,
+        v,
+        g,
+        out,
+        T,
+        eps,
+        H=H,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        BT=BT,
+        num_warps=4,
+    )
+    return out

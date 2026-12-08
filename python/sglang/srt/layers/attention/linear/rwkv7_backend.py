@@ -39,6 +39,8 @@ from sglang.kernels.ops.attention.fla.rwkv7 import (
     chunk_rwkv7_varlen,
     fused_recurrent_rwkv7_decode,
     fused_recurrent_rwkv7_varlen,
+    rwkv7_add_ln_token_shift_mix1_decode,
+    rwkv7_add_ln_token_shift_mix6_decode,
     rwkv7_token_shift_decode,
     rwkv7_token_shift_varlen,
 )
@@ -120,6 +122,75 @@ class RWKV7AttnBackend(MambaAttnBackendBase):
             m2.mamba_track_mask_indices = mask_idx
             m2.conv_states_mask_indices = forward_batch.mamba_track_indices[mask_idx]
         self.forward_metadata = m2
+
+    def is_pure_decode(self) -> bool:
+        """Return True when the current forward batch is single-token decode only."""
+        metadata = self.forward_metadata
+        return (
+            isinstance(metadata, Mamba2Metadata)
+            and metadata.num_prefills == 0
+            and not metadata.is_target_verify
+        )
+
+    def add_ln_token_shift_mix6_decode(
+        self,
+        residual: torch.Tensor,
+        prev_out: Optional[torch.Tensor],
+        ln_weight: torch.Tensor,
+        ln_bias: Optional[torch.Tensor],
+        eps: float,
+        layer_id: int,
+        x_r: torch.Tensor,
+        x_w: torch.Tensor,
+        x_k: torch.Tensor,
+        x_v: torch.Tensor,
+        x_a: torch.Tensor,
+        x_g: torch.Tensor,
+    ):
+        metadata = self.forward_metadata
+        assert isinstance(metadata, Mamba2Metadata)
+        conv_state = self.state_layer_cache(layer_id).conv[0]
+        return rwkv7_add_ln_token_shift_mix6_decode(
+            residual=residual,
+            prev_out=prev_out,
+            ln_weight=ln_weight,
+            ln_bias=ln_bias,
+            eps=eps,
+            conv_state=conv_state,
+            state_indices=metadata.mamba_cache_indices,
+            state_offset=0,
+            x_r=x_r,
+            x_w=x_w,
+            x_k=x_k,
+            x_v=x_v,
+            x_a=x_a,
+            x_g=x_g,
+        )
+
+    def add_ln_token_shift_mix1_decode(
+        self,
+        residual: torch.Tensor,
+        attn_out: torch.Tensor,
+        ln_weight: torch.Tensor,
+        ln_bias: Optional[torch.Tensor],
+        eps: float,
+        layer_id: int,
+        ffn_x_k: torch.Tensor,
+    ):
+        metadata = self.forward_metadata
+        assert isinstance(metadata, Mamba2Metadata)
+        conv_state = self.state_layer_cache(layer_id).conv[0]
+        return rwkv7_add_ln_token_shift_mix1_decode(
+            residual=residual,
+            attn_out=attn_out,
+            ln_weight=ln_weight,
+            ln_bias=ln_bias,
+            eps=eps,
+            conv_state=conv_state,
+            state_indices=metadata.mamba_cache_indices,
+            state_offset=self.hidden_size,
+            ffn_x_k=ffn_x_k,
+        )
 
     def token_shift(
         self,
